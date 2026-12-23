@@ -45,13 +45,43 @@ enum Realism {
         return .init(resource, sampler: .init(d))
     }
 
-    /// The baked Earth picture from the asset catalog, or plain blue.
-    static func earthMaterial() async -> PhysicallyBasedMaterial {
-        var material = pbrMat(UIColor(red: 0.1, green: 0.3, blue: 0.8, alpha: 1), rough: 0.8)
-        if let texture = try? await TextureResource(named: "earth") {
-            material.baseColor = .init(texture: .init(texture))
+    /// The photo globe, turned so that a place on it (in degrees) faces the
+    /// viewer. Its local Y axis is north, so spin it about that. `glowing`
+    /// shows it in full daylight where there's no sun to light it.
+    static func earth(centre: SIMD3<Float>, radius: Float, eye: SIMD3<Float>,
+                      latitude: Float, longitude: Float, glowing: Bool = false) async -> Entity {
+        let earth: Entity
+        if let model = try? await Entity(named: "earth", in: .main) {
+            earth = model
+        } else {
+            print("earth.usdz is missing from the app bundle")
+            earth = ModelEntity(mesh: .generateSphere(radius: 1),
+                                materials: [pbrMat(UIColor(red: 0.1, green: 0.3, blue: 0.8, alpha: 1), rough: 0.8)])
         }
-        return material
+        if glowing { shine(earth) }
+        let view = simd_normalize(eye - centre)
+        let turn = atan2(view.x, view.z), rise = asin(view.y)
+        let globe = Entity()
+        globe.addChild(earth)
+        globe.scale = .init(repeating: radius)
+        globe.position = centre
+        globe.orientation = simd_quatf(angle: turn, axis: [0, 1, 0])
+            * simd_quatf(angle: latitude * .pi / 180 - rise, axis: [1, 0, 0])
+            * simd_quatf(angle: -longitude * .pi / 180, axis: [0, 1, 0])
+        return globe
+    }
+
+    private static func shine(_ entity: Entity) {
+        if let part = entity as? ModelEntity, var mesh = part.model {
+            mesh.materials = mesh.materials.map { material in
+                guard let paint = material as? PhysicallyBasedMaterial else { return material }
+                var lit = UnlitMaterial(color: .white)
+                lit.color = .init(tint: paint.baseColor.tint, texture: paint.baseColor.texture)
+                return lit
+            }
+            part.model = mesh
+        }
+        for child in entity.children { shine(child) }
     }
 
     /// Woven cloth bumps for the gloves.
@@ -67,65 +97,121 @@ enum Realism {
         return await texture(picture, .normal)
     }
 
-    // MARK: - Panel texture helpers (nonisolated pure functions)
+    /// A soft blue band that follows Earth's horizon as seen from where you stand.
+    static func atmosphere(centre: SIMD3<Float>, radius: Float, eye: SIMD3<Float>) async -> Entity? {
+        let toCenter = centre - eye
+        let distance = simd_length(toCenter)
+        let axis = toCenter / distance
+        let side = simd_normalize(simd_cross(axis, [1, 0, 0]))
+        let up = simd_cross(axis, side)
 
-    /// Distance in pixels to the nearest seam; every other row is offset.
-    private static nonisolated func seam(_ x: Int, _ y: Int, plate: Int) -> Int {
-        let shifted = (x + (y / plate % 2) * plate / 2) % plate
-        let row = y % plate
-        return min(shifted, plate - shifted, row, plate - row)
-    }
+        let limb = asin(radius / distance)
+        let inner: Float = -0.07   // radians over the planet
+        let outer: Float = 0.05    // radians out into space
+        let rows = 24
+        let segments = 180
+        // All of it hangs in front of the globe, so no part dips behind the edge
+        let s = distance * sin(limb + inner)
+        let reach = distance * cos(limb + inner) - sqrt(max(radius * radius - s * s, 0)) - 0.6
 
-    private static nonisolated func rivet(_ x: Int, _ y: Int, plate: Int) -> Bool {
-        let dx = x % 32 - 16, dy = y % plate - 10
-        return dx * dx + dy * dy < 9
-    }
+        var positions: [SIMD3<Float>] = []
+        var uvs: [SIMD2<Float>] = []
+        var indices: [UInt32] = []
 
-    private static nonisolated func shade(_ x: Int, _ y: Int, size: Int, plate: Int) -> Float {
-        let column = (x + (y / plate % 2) * plate / 2) % size / plate
-        let tone = 0.8 + Float((column * 7 + (y / plate) * 13) % 5) * 0.05
-        let grime = Float((x * 37 + y * 91 + x * y % 53) % 17) / 17 * 0.06
-        return seam(x, y, plate: plate) < 2 ? 0.35 : tone - grime
-    }
-
-    /// Adds hull plating, seams and rivets to the metal surfaces under `entity`.
-    static func addPanels(to entity: Entity) async {
-        let size = 512, plate = 128
-        let colour = await image(width: size, height: size) { x, y in
-            SIMD3<Float>(repeating: rivet(x, y, plate: plate) ? 0.6 : shade(x, y, size: size, plate: plate))
-        }
-        let bumps = await image(width: size, height: size) { x, y in
-            func height(_ x: Int, _ y: Int) -> Float {
-                let a = (x + size) % size
-                let b = (y + size) % size
-                let rivetH: Float = rivet(a, b, plate: plate) ? 1.0 : 0.0
-                let seamH: Float = min(Float(seam(a, b, plate: plate)), 3) / 3
-                return rivetH + seamH
+        for row in 0...rows {
+            let u = Float(row) / Float(rows)
+            let angle = limb + inner + (outer - inner) * u
+            for i in 0...segments {
+                let turn = Float(i) / Float(segments) * 2 * .pi
+                let across = side * cos(turn) + up * sin(turn)
+                let ray = axis * cos(angle) + across * sin(angle)
+                positions.append(eye + ray * reach)
+                uvs.append([u, 0.5])
             }
-            let dx: Float = height(x - 1, y) - height(x + 1, y)
-            let dy: Float = height(x, y + 1) - height(x, y - 1)
-            let n = simd_normalize(SIMD3<Float>(dx, dy, 1.6))
-            return n * 0.5 + SIMD3<Float>(repeating: 0.5)
         }
-        guard let paint = await texture(colour, .color),
-              let normal = await texture(bumps, .normal) else { return }
-
-        func visit(_ e: Entity) {
-            if var model = e.components[ModelComponent.self] {
-                model.materials = model.materials.map { material in
-                    // Only the hull-like metals (metallic 0.7 to 0.8)
-                    guard var m = material as? PhysicallyBasedMaterial,
-                          m.metallic.scale > 0.69, m.metallic.scale < 0.81 else { return material }
-                    m.baseColor = .init(tint: m.baseColor.tint, texture: tiled(paint))
-                    m.normal = .init(texture: tiled(normal))
-                    m.textureCoordinateTransform = .init(scale: [2, 2])
-                    return m
-                }
-                e.components.set(model)
+        let stride = UInt32(segments + 1)
+        for row in 0..<UInt32(rows) {
+            for i in 0..<UInt32(segments) {
+                let a = row * stride + i
+                let b = a + stride
+                indices += [a, b, a + 1, a + 1, b, b + 1]
             }
-            for child in e.children { visit(child) }
         }
-        visit(entity)
+
+        var descriptor = MeshDescriptor(name: "atmosphere")
+        descriptor.positions = MeshBuffers.Positions(positions)
+        descriptor.textureCoordinates = MeshBuffers.TextureCoordinates(uvs)
+        descriptor.primitives = .triangles(indices)
+
+        guard let image = glowImage(peak: -inner / (outer - inner)),
+              let mesh = try? MeshResource.generate(from: [descriptor]),
+              let texture = try? await TextureResource(image: image,
+                                                       options: .init(semantic: .color))
+        else { return nil }
+
+        var material = UnlitMaterial()
+        material.color = .init(texture: .init(texture))
+        material.blending = .transparent(opacity: 1.0)
+        material.faceCulling = .none
+        return ModelEntity(mesh: mesh, materials: [material])
+    }
+
+    /// Gradient that is brightest at the horizon and fades out on both sides.
+    private static func glowImage(peak: Float) -> CGImage? {
+        let width = 256
+        var pixels: [UInt8] = []
+        for _ in 0..<4 {
+            for x in 0..<width {
+                let u = Float(x) / Float(width - 1)
+                let t = u < peak ? u / peak : (1 - u) / (1 - peak)
+                let alpha = t * t * 0.9
+                // premultiplied colour
+                pixels += [UInt8(90 * alpha), UInt8(170 * alpha),
+                           UInt8(255 * alpha), UInt8(255 * alpha)]
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(width: width, height: 4, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true,
+                       intent: .defaultIntent)
+    }
+
+    /// A sphere of stars as one mesh: tiny squares facing the middle.
+    static func stars(radius: Float, count: Int) -> Entity? {
+        var positions: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        for _ in 0..<count {
+            let z = Float.random(in: -1...1), a = Float.random(in: 0...(2 * .pi))
+            let r = (1 - z * z).squareRoot()
+            let d = SIMD3<Float>(r * cos(a), z, r * sin(a))
+            let side = simd_normalize(simd_cross(d, abs(d.y) < 0.9 ? [0, 1, 0] : [1, 0, 0]))
+            let up = simd_cross(side, d)
+            // Mostly faint, a few bright
+            let size = radius * (0.0006 + 0.0016 * pow(Float.random(in: 0...1), 5))
+            let base = UInt32(positions.count)
+            positions += [d * radius - side * size, d * radius - up * size,
+                          d * radius + side * size, d * radius + up * size]
+            indices += [base, base + 1, base + 2, base, base + 2, base + 3]
+        }
+        var descriptor = MeshDescriptor(name: "stars")
+        descriptor.positions = MeshBuffers.Positions(positions)
+        descriptor.primitives = .triangles(indices)
+        guard let mesh = try? MeshResource.generate(from: [descriptor]) else { return nil }
+        var material = UnlitMaterial(color: .white)
+        material.faceCulling = .none
+        return ModelEntity(mesh: mesh, materials: [material])
+    }
+
+    /// Reflections of the station's own interior, for everything inside it.
+    static func interiorLight() async -> Entity? {
+        guard let picture = UIImage(named: "bake-env")?.cgImage,
+              let environment = try? await EnvironmentResource(equirectangular: picture, withName: "interior")
+        else { return nil }
+        let light = Entity()
+        light.components.set(ImageBasedLightComponent(source: .single(environment), intensityExponent: 0.4))
+        return light
     }
 
     /// Light from space: black sky, a hard sun and blue bounce from Earth.

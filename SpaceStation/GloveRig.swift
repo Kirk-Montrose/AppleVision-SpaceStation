@@ -32,19 +32,10 @@ final class GloveRig {
         right.dress(weave)
     }
 
-    func apply(_ anchor: HandAnchor) {
-        let isLeft = anchor.chirality == .left
+    func apply(_ hand: HandPose?, isLeft: Bool) {
         let glove = isLeft ? left : right
-        guard anchor.isTracked, let skeleton = anchor.handSkeleton else {
-            glove.root.isEnabled = false
-            return
-        }
-        glove.root.isEnabled = true
-
-        func p(_ name: HandSkeleton.JointName) -> SIMD3<Float> {
-            (anchor.originFromAnchorTransform * skeleton.joint(name).anchorFromJointTransform).translation
-        }
-        glove.pose(p, isLeft: isLeft, thickness: thickness)
+        glove.root.isEnabled = hand != nil
+        if let hand { glove.pose({ hand[$0] }, back: hand.back, isLeft: isLeft, thickness: thickness) }
     }
 }
 
@@ -100,16 +91,12 @@ private final class Glove {
         next += 1
     }
 
-    func pose(_ p: (HandSkeleton.JointName) -> SIMD3<Float>, isLeft: Bool, thickness: Float) {
+    func pose(_ p: (HandSkeleton.JointName) -> SIMD3<Float>, back: SIMD3<Float>,
+              isLeft: Bool, thickness: Float) {
         next = 0
         let wrist = p(.wrist)
         // 0.09 m is a typical wrist-to-middle-knuckle distance
         let size = simd_distance(wrist, p(.middleFingerKnuckle)) / 0.09 * thickness
-
-        // Direction out of the back of the hand
-        var back = simd_cross(p(.indexFingerKnuckle) - wrist, p(.littleFingerKnuckle) - wrist)
-        if !isLeft { back = -back }
-        back = simd_length(back) > 0 ? simd_normalize(back) : [0, 1, 0]
 
         let fingers: [([HandSkeleton.JointName], Float)] = [
             ([.indexFingerMetacarpal, .indexFingerKnuckle, .indexFingerIntermediateBase,

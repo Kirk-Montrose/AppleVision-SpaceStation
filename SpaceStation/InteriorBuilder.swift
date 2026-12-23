@@ -3,22 +3,26 @@ import RealityKit
 import UIKit
 
 /// Animated pieces of the interior that the rig drives every frame.
+@MainActor
 final class InteriorRefs {
-    var targets: [ModelEntity] = []
+    var targets: [Entity] = []
     var targetBases: [SIMD3<Float>] = []
     var freeSpots: [SIMD3<Float>] = []   // where a target can go after a hit
-    var blinkers: [Entity] = []          // small LEDs, toggled on a phase
-    var spinners: [(Entity, Float)] = [] // things that rotate in place (door wheel, targets)
-    var floaters: [(Entity, SIMD3<Float>, Float)] = []
-    var holoHolder = Entity()            // mini station goes here when loaded
-    var earth: ModelEntity?
+    var blinkers: [Entity] = []
+    var spinners: [(Entity, Float)] = []
+    var solids: [ModelEntity] = []       // surfaces a tap can land on
+    let room = Entity()                  // everything lit by the room
+    let holoHolder = Entity()            // miniature station over the table
+    var earth: Entity?
+    let glow = Entity()                  // Earth's air; see `updateGlow`
+    var moon: OrbitingMoon?
     let scoreHolder = Entity()
 
     func showScore(_ score: Int) {
         for child in Array(scoreHolder.children) { child.removeFromParent() }
-        let text = textEnt("TARGETS  \(score)", size: 0.16,
+        let text = textEnt("TARGETS  \(score)", size: 0.13,
                            unlitMat(UIColor(red: 1, green: 0.62, blue: 0.15, alpha: 1)))
-        text.position = [0, 0, 0.04]
+        text.position = [0, 0, 0.02]
         scoreHolder.addChild(text)
     }
 }
@@ -115,363 +119,258 @@ func torusEnt(_ majorRadius: Float, _ minorRadius: Float, _ material: RealityKit
     ModelEntity(mesh: torusMesh(majorRadius: majorRadius, minorRadius: minorRadius), materials: [material])
 }
 
-/// Builds the whole station interior in world space (user starts at the
-/// origin, facing -Z, floor at y = 0). Hub centre is at (0, 0, -1).
+/// Loads the interior modelled in Blender/interior.py and dresses it.
+///
+/// Its lighting is baked: each surface glows with a picture of itself already
+/// lit, and only reflections are computed live. The user starts at the origin
+/// facing -Z with the floor at y = 0; the hub centre is at (0, 0, -1).
+@MainActor
 enum InteriorBuilder {
-    static let hub = SIMD3<Float>(0, 0, -1)
-    static let hubRadius: Float = 4.2
-    static let wallHeight: Float = 3.3
-    static let corridorLength: Float = 8
-    static let corridorEndZ: Float = hub.z - hubRadius - corridorLength
+    nonisolated static let hub = SIMD3<Float>(0, 0, -1)
+    nonisolated static let corridorEndZ: Float = -13.2
 
-    // Shared materials
-    private static let hull = pbrMat(UIColor(white: 0.62, alpha: 1), rough: 0.42, metal: 0.75)
-    private static let hullAlt = pbrMat(UIColor(white: 0.5, alpha: 1), rough: 0.48, metal: 0.75)
-    private static let dark = pbrMat(UIColor(white: 0.16, alpha: 1), rough: 0.55, metal: 0.6)
-    private static let floorMat = pbrMat(UIColor(white: 0.28, alpha: 1), rough: 0.6, metal: 0.7)
-    private static let brass = pbrMat(UIColor(red: 0.72, green: 0.57, blue: 0.28, alpha: 1), rough: 0.3, metal: 0.85)
-    private static let orange = pbrMat(UIColor(red: 0.9, green: 0.45, blue: 0.12, alpha: 1), rough: 0.45, metal: 0.3)
-    private static let stripWarm = unlitMat(UIColor(red: 1, green: 0.9, blue: 0.7, alpha: 1))
-    private static let stripCyan = unlitMat(UIColor(red: 0.45, green: 0.9, blue: 1, alpha: 1))
-    private static let screenCyan = unlitMat(UIColor(red: 0.15, green: 0.75, blue: 0.95, alpha: 1))
-    private static let screenAmber = unlitMat(UIColor(red: 1, green: 0.62, blue: 0.15, alpha: 1))
-    private static let ledRed = unlitMat(.red)
-    private static let ledGreen = unlitMat(UIColor(red: 0.3, green: 1, blue: 0.45, alpha: 1))
+    static func build() async -> (root: Entity, refs: InteriorRefs) {
+        let root = Entity()
+        let refs = InteriorRefs()
+        let room = refs.room
+        root.addChild(room)
+
+        if let light = await Realism.interiorLight() {
+            root.addChild(light)
+            room.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light))
+        }
+        if let model = try? await Entity(named: "interior", in: .main) {
+            await dress(model, refs: refs)
+            room.addChild(model)
+        } else {
+            print("interior.usdz is missing from the app bundle")
+        }
+        await addTargets(to: room, refs: refs)
+        await addHologram(to: room, refs: refs)
+        addSigns(to: room, refs: refs)
+        await addSpace(to: root, refs: refs)
+        return (root, refs)
+    }
 
     /// The closest clear patch of floor: the open ring around the holo table
-    /// (inside the consoles), or the lane down the corridor.
+    /// (inside the furniture), or the lane down the corridor.
     static func nearestStandingPoint(to p: SIMD3<Float>) -> SIMD3<Float> {
         let offset = SIMD2<Float>(p.x - hub.x, p.z - hub.z)
         let distance = simd_length(offset)
         let direction = distance > 0.001 ? offset / distance : [0, 1]
-        let ring = direction * min(max(distance, 1.0), 2.5)
+        let ring = direction * min(max(distance, 1.0), 2.25)
         let inHub = SIMD3<Float>(hub.x + ring.x, 0, hub.z + ring.y)
-        let inCorridor = SIMD3<Float>(min(max(p.x, -0.8), 0.8), 0,
-                                      min(max(p.z, corridorEndZ + 0.9), hub.z - 2))
+        let inCorridor = SIMD3<Float>(min(max(p.x, -0.5), 0.5), 0,
+                                      min(max(p.z, corridorEndZ + 0.8), hub.z - 2))
         let floor = SIMD3<Float>(p.x, 0, p.z)
         return simd_distance(floor, inHub) <= simd_distance(floor, inCorridor) ? inHub : inCorridor
     }
 
-    static func build() -> (root: Entity, refs: InteriorRefs) {
-        let root = Entity()
-        root.name = "Interior"
-        let refs = InteriorRefs()
-
-        buildHub(root: root, refs: refs)
-        buildCorridor(root: root, refs: refs)
-        buildConsoles(root: root, refs: refs)
-        buildHoloTable(root: root, refs: refs)
-        buildProps(root: root, refs: refs)
-        buildOutside(root: root, refs: refs)
-        buildTargets(root: root, refs: refs)
-
-        return (root, refs)
-    }
-
-    // MARK: - Hub shell
-
-    private static func buildHub(root: Entity, refs: InteriorRefs) {
-        let c = hub, r = hubRadius, h = wallHeight
-
-        // Floor and ceiling discs, with trim rings and radial light strips.
-        root.addChild(cylEnt(0.1, r + 0.25, floorMat, at: [c.x, -0.05, c.z]))
-        root.addChild(cylEnt(0.1, r + 0.25, dark, at: [c.x, h + 0.05, c.z]))
-        for ringR in [Float(1.2), 2.4, 3.6] {
-            let ring = torusEnt(ringR, 0.022, brass)
-            ring.position = [c.x, 0.012, c.z]
-            ring.orientation = simd_quatf(angle: .pi / 2, axis: [1, 0, 0])
-            root.addChild(ring)
+    /// Bounces a floating ball-shaped thing off the walls, floor and table.
+    static func keepInside(_ position: SIMD3<Float>, velocity: SIMD3<Float>,
+                           radius: Float) -> (SIMD3<Float>, SIMD3<Float>) {
+        var p = position, v = velocity
+        func bounce(_ n: SIMD3<Float>) {
+            let into = simd_dot(v, n)
+            if into < 0 { v -= n * into * 1.6 }
         }
-        for i in 0..<8 {
-            let a = Float(i) * .pi / 4
-            let strip = boxEnt([0.07, 0.012, 2.9], stripCyan,
-                               at: [c.x + sin(a) * 2.15, 0.008, c.z + cos(a) * 2.15], rotY: a)
-            root.addChild(strip)
-        }
-        // Ceiling light ring + the hub's main light.
-        let ceilRing = torusEnt(1.5, 0.05, stripWarm)
-        ceilRing.position = [c.x, h - 0.06, c.z]
-        ceilRing.orientation = simd_quatf(angle: .pi / 2, axis: [1, 0, 0])
-        root.addChild(ceilRing)
-        let hubLight = Entity()
-        hubLight.components.set(PointLightComponent(color: .white, intensity: 2600, attenuationRadius: 11))
-        hubLight.position = [c.x, h - 0.5, c.z]
-        root.addChild(hubLight)
-
-        // Wall panels. Skipped segments: corridor mouth (-Z), three
-        // portholes (left / -X side), airlock (+Z, behind the user).
-        let segments = 18
-        for i in 0..<segments {
-            let a = Float(i) * 2 * .pi / Float(segments)
-            let dir = SIMD3<Float>(sin(a), 0, cos(a))       // outward
-            let pos = SIMD3<Float>(c.x + dir.x * r, h / 2, c.z + dir.z * r)
-            let isCorridor = abs(dir.z + 1) < 0.2 && abs(dir.x) < 0.45
-            let isAirlock = abs(dir.z - 1) < 0.2 && abs(dir.x) < 0.45
-            let isPorthole = dir.x < -0.82
-            if isCorridor || isAirlock { continue }
-            if isPorthole {
-                buildPorthole(root: root, at: pos, centre: c)
-                continue
+        // Down the corridor
+        let fits = abs(p.x) < 0.95 && p.y < 2.2
+        if p.z < -4.75 && fits || p.z < -5.3 {
+            let side = 1.0 - radius
+            if abs(p.x) > side { p.x = side * (p.x < 0 ? -1 : 1); bounce([p.x < 0 ? 1 : -1, 0, 0]) }
+            if p.y > 2.32 - radius { p.y = 2.32 - radius; bounce([0, -1, 0]) }
+            if p.z < corridorEndZ + 0.1 + radius { p.z = corridorEndZ + 0.1 + radius; bounce([0, 0, 1]) }
+        } else {
+            let out = SIMD3<Float>(p.x - hub.x, 0, p.z - hub.z)
+            let far = simd_length(out)
+            // The dome closes in towards the top
+            let wall = (p.y < 2.3 ? 4.15 : 4.15 - (p.y - 2.3) * 1.1) - radius
+            if far > wall {
+                let n = -out / far
+                p = [hub.x - n.x * wall, p.y, hub.z - n.z * wall]
+                bounce(n)
             }
-            let panel = boxEnt([1.42, h, 0.12], i % 2 == 0 ? hull : hullAlt, at: pos)
-            panel.look(at: [c.x, h / 2, c.z], from: pos, relativeTo: nil)
-            root.addChild(panel)
-            // Inset detail + a light slit on some panels.
-            let inward = -dir
-            let insetPos = pos + inward * 0.075
-            let inset = boxEnt([0.9, 2.2, 0.03], dark, at: [insetPos.x, h / 2, insetPos.z])
-            inset.look(at: [c.x, h / 2, c.z], from: insetPos, relativeTo: nil)
-            root.addChild(inset)
-            if i % 3 == 0 {
-                let slitPos = pos + inward * 0.1
-                let slit = boxEnt([0.05, 2.6, 0.02], stripWarm, at: [slitPos.x, h / 2, slitPos.z])
-                slit.look(at: [c.x, h / 2, c.z], from: slitPos, relativeTo: nil)
-                root.addChild(slit)
-            }
-            if i % 4 == 1 {
-                let ledPos = pos + inward * 0.11 + SIMD3<Float>(0, 1.15, 0)
-                let led = boxEnt([0.07, 0.07, 0.03], i % 8 == 1 ? ledRed : ledGreen, at: ledPos)
-                led.look(at: [c.x, ledPos.y, c.z], from: ledPos, relativeTo: nil)
-                root.addChild(led)
-                refs.blinkers.append(led)
-            }
-        }
-
-        buildAirlock(root: root, refs: refs, at: [c.x, 0, c.z + r])
-    }
-
-    private static func buildPorthole(root: Entity, at pos: SIMD3<Float>, centre: SIMD3<Float>) {
-        let y: Float = 1.7
-        let frame = torusEnt(0.58, 0.07, brass)
-        frame.position = [pos.x, y, pos.z]
-        frame.look(at: [centre.x, y, centre.z], from: frame.position, relativeTo: nil)
-        root.addChild(frame)
-        // Four bolts and a small label light under each porthole.
-        for k in 0..<4 {
-            let a = Float(k) * .pi / 2 + .pi / 4
-            let bolt = ModelEntity(mesh: .generateSphere(radius: 0.035), materials: [brass])
-            let local = SIMD3<Float>(cos(a) * 0.58, sin(a) * 0.58, 0)
-            bolt.position = frame.position + frame.orientation.act(local)
-            root.addChild(bolt)
-        }
-        let under = pos + (centre - pos) * 0.02
-        root.addChild(boxEnt([0.3, 0.04, 0.03], stripCyan, at: [under.x, 0.92, under.z]))
-    }
-
-    private static func buildAirlock(root: Entity, refs: InteriorRefs, at wallPos: SIMD3<Float>) {
-        // Door slab in the +Z wall gap, with cross brace, wheel and lights.
-        let door = boxEnt([1.7, 2.7, 0.14], dark, at: [wallPos.x, 1.35, wallPos.z - 0.05])
-        root.addChild(door)
-        for s: Float in [-1, 1] {
-            let brace = boxEnt([0.14, 2.6, 0.05], brass,
-                               at: [wallPos.x, 1.35, wallPos.z - 0.14], rotZ: s * 0.55)
-            root.addChild(brace)
-        }
-        let wheel = torusEnt(0.21, 0.03, ledRed)
-        wheel.position = [wallPos.x + 0.55, 1.35, wallPos.z - 0.18]
-        root.addChild(wheel)
-        refs.spinners.append((wheel, 0.8))
-        // Hazard stripes on the floor in front of the door.
-        for i in 0..<7 {
-            let stripeMat: RealityKit.Material = i % 2 == 0 ? unlitMat(UIColor(red: 0.95, green: 0.75, blue: 0.1, alpha: 1)) : dark
-            root.addChild(boxEnt([0.24, 0.012, 0.5], stripeMat,
-                                 at: [wallPos.x - 0.72 + Float(i) * 0.24, 0.008, wallPos.z - 0.75], rotY: 0.6))
-        }
-        let sign = textEnt("AIRLOCK 1", size: 0.14, unlitMat(UIColor(red: 1, green: 0.55, blue: 0.2, alpha: 1)))
-        sign.position = [wallPos.x, 2.95, wallPos.z - 0.16]
-        sign.orientation = simd_quatf(angle: .pi, axis: [0, 1, 0])
-        root.addChild(sign)
-    }
-
-    // MARK: - Corridor
-
-    private static func buildCorridor(root: Entity, refs: InteriorRefs) {
-        let startZ = hub.z - hubRadius            // -5.2
-        let length = corridorLength
-        let midZ = startZ - length / 2
-        let w: Float = 1.3                        // half width
-        let h: Float = 2.7
-
-        root.addChild(boxEnt([w * 2, 0.1, length], floorMat, at: [0, -0.05, midZ]))
-        root.addChild(boxEnt([w * 2, 0.1, length], dark, at: [0, h + 0.05, midZ]))
-        root.addChild(boxEnt([0.12, h, length], hull, at: [-w, h / 2, midZ]))
-        root.addChild(boxEnt([0.12, h, length], hull, at: [w, h / 2, midZ]))
-
-        // Ribs, ceiling light strips and wall pipes down the tunnel.
-        for i in 0..<5 {
-            let z = startZ - 0.6 - Float(i) * 1.7
-            root.addChild(boxEnt([0.18, h, 0.18], brass, at: [-w + 0.05, h / 2, z]))
-            root.addChild(boxEnt([0.18, h, 0.18], brass, at: [w - 0.05, h / 2, z]))
-            root.addChild(boxEnt([w * 2, 0.18, 0.18], brass, at: [0, h - 0.05, z]))
-            root.addChild(boxEnt([1.1, 0.03, 0.28], stripWarm, at: [0, h - 0.02, z - 0.8]))
-            if i % 2 == 0 {
-                let light = Entity()
-                light.components.set(PointLightComponent(color: UIColor(red: 1, green: 0.93, blue: 0.8, alpha: 1),
-                                                         intensity: 700, attenuationRadius: 5))
-                light.position = [0, h - 0.4, z - 0.8]
-                root.addChild(light)
-            }
-        }
-        for side: Float in [-1, 1] {
-            root.addChild(cylEnt(length, 0.045, brass, at: [side * (w - 0.16), h - 0.35, midZ], rotX: .pi / 2))
-            root.addChild(cylEnt(length, 0.03, dark, at: [side * (w - 0.16), 0.4, midZ], rotX: .pi / 2))
-        }
-        // End wall built around a big round window onto space, flanked by beacons.
-        let endZ = corridorEndZ
-        root.addChild(boxEnt([0.45, h, 0.12], dark, at: [-1.075, h / 2, endZ]))
-        root.addChild(boxEnt([0.45, h, 0.12], dark, at: [1.075, h / 2, endZ]))
-        root.addChild(boxEnt([1.7, 0.7, 0.12], dark, at: [0, 0.35, endZ]))
-        root.addChild(boxEnt([1.7, 0.32, 0.12], dark, at: [0, h - 0.16, endZ]))
-        let frame = torusEnt(0.85, 0.08, brass)
-        frame.position = [0, 1.55, endZ + 0.05]
-        root.addChild(frame)
-        for side: Float in [-1, 1] {
-            let beacon = boxEnt([0.09, 0.09, 0.05], ledRed, at: [side * (w - 0.25), h - 0.3, endZ + 0.08])
-            root.addChild(beacon)
-            refs.blinkers.append(beacon)
-        }
-        let sign = textEnt("OBSERVATION", size: 0.11, stripWarm)
-        sign.position = [0, h - 0.17, endZ + 0.08]
-        root.addChild(sign)
-    }
-
-    // MARK: - Consoles, holo table, props, outside, targets
-
-    private static func buildConsoles(root: Entity, refs: InteriorRefs) {
-        let c = hub
-        // Four console stations angled around the hub, facing the centre.
-        let spots: [(Float, RealityKit.Material)] = [(0.7, screenCyan), (2.2, screenAmber), (3.9, screenCyan), (5.5, screenAmber)]
-        for (a, screenMat) in spots {
-            let dir = SIMD3<Float>(sin(a), 0, cos(a))
-            let pos = SIMD3<Float>(c.x + dir.x * 3.1, 0, c.z + dir.z * 3.1)
-            let station = Entity()
-            station.position = pos
-            station.look(at: [c.x, 0, c.z], from: pos, relativeTo: nil)
-            root.addChild(station)
-
-            station.addChild(boxEnt([1.5, 0.75, 0.55], dark, at: [0, 0.375, 0]))
-            station.addChild(boxEnt([1.5, 0.06, 0.6], hull, at: [0, 0.78, 0]))
-            let screen = boxEnt([1.3, 0.62, 0.04], screenMat, at: [0, 1.22, 0.16], rotX: -0.32)
-            station.addChild(screen)
-            station.addChild(boxEnt([1.34, 0.68, 0.03], dark, at: [0, 1.22, 0.19], rotX: -0.32))
-            // Keyboard buttons: a grid of little glowing cubes.
-            for row in 0..<3 {
-                for col in 0..<7 {
-                    let m = (row * 7 + col) % 5 == 0 ? ledRed : ((row + col) % 3 == 0 ? ledGreen : stripCyan)
-                    station.addChild(boxEnt([0.09, 0.025, 0.09], m,
-                                            at: [-0.54 + Float(col) * 0.18, 0.83, -0.12 + Float(row) * 0.15]))
+            if p.y > 3.1 - radius { p.y = 3.1 - radius; bounce([0, -1, 0]) }
+            if far < 0.76 + radius && p.y < 0.92 + radius {       // holo table
+                if p.y > 0.8 || far < 0.01 {
+                    p.y = 0.92 + radius
+                    bounce([0, 1, 0])
+                } else {
+                    let n = out / far
+                    p = [hub.x + n.x * (0.76 + radius), p.y, hub.z + n.z * (0.76 + radius)]
+                    bounce(n)
                 }
             }
-            let led = boxEnt([0.06, 0.06, 0.03], ledGreen, at: [0.62, 1.05, 0.1])
-            station.addChild(led)
-            refs.blinkers.append(led)
+        }
+        if p.y < radius { p.y = radius; bounce([0, 1, 0]) }
+        return (p, v)
+    }
+
+    // MARK: - Materials
+
+    private static let glows: [String: UIColor] = [
+        "void": UIColor(white: 0.03, alpha: 1),      // gaps between plates
+        "lamp": UIColor(red: 1, green: 0.96, blue: 0.9, alpha: 1),
+        "warm": UIColor(red: 1, green: 0.86, blue: 0.66, alpha: 1),
+        "sky": UIColor(red: 0.86, green: 0.94, blue: 1, alpha: 1),
+        "cyan": UIColor(red: 0.42, green: 0.9, blue: 1, alpha: 1),
+        "amber": UIColor(red: 1, green: 0.62, blue: 0.2, alpha: 1),
+        "green": UIColor(red: 0.35, green: 1, blue: 0.5, alpha: 1),
+        "red": UIColor(red: 1, green: 0.25, blue: 0.2, alpha: 1),
+        "grow": UIColor(red: 1, green: 0.8, blue: 0.93, alpha: 1),
+    ]
+    private static let roughness: [String: Float] = [
+        "deck": 0.95, "deck2": 0.95, "dark": 0.25, "panel": 0.38, "panel2": 0.4, "arch": 0.3, "orange": 0.35,
+        "teal": 0.42, "key": 0.45, "fabric": 0.6, "leaf": 0.8, "leaf2": 0.8, "soil": 1,
+    ]
+
+    /// Parts are named "bucket_material" by the Blender script.
+    private static func dress(_ model: Entity, refs: InteriorRefs) async {
+        var baked: [String: TextureResource] = [:]
+        for bucket in ["hub", "floor", "hall"] {
+            baked[bucket] = try? await TextureResource(named: "bake-\(bucket)")
+        }
+        var screens: [TextureResource?] = []
+        for i in 0..<4 { screens.append(try? await TextureResource(named: "screen\(i)")) }
+
+        func material(bucket: String, paint: String) -> RealityKit.Material {
+            if bucket.hasPrefix("Screen"), let index = Int(bucket.dropFirst(6)), let picture = screens[index] {
+                var m = UnlitMaterial()
+                m.color = .init(texture: .init(picture))
+                return m
+            }
+            if let glow = glows[paint] { return unlitMat(glow) }
+            guard let texture = baked[bucket] else {
+                return pbrMat(UIColor(red: 0.6, green: 0.08, blue: 0.05, alpha: 1), rough: 0.4)
+            }
+            let metal = paint == "steel" || paint == "copper"
+            var m = pbrMat(metal ? UIColor(white: 0.3, alpha: 1) : .black,
+                           rough: metal ? 0.38 : roughness[paint] ?? 0.6, metal: metal ? 1 : 0)
+            m.emissiveColor = .init(texture: .init(texture))
+            m.emissiveIntensity = metal ? 0.8 : 1
+            return m
         }
 
-        // Score board on the corridor-side wall of the hub, right of the mouth.
+        func visit(_ entity: Entity, _ inherited: [String]) {
+            let split = entity.name.split(separator: "_", maxSplits: 1).map(String.init)
+            let known = split.count == 2 && (baked[split[0]] != nil || split[0] == "glow"
+                || ["Blink", "Screen", "Spin"].contains { split[0].hasPrefix($0) })
+            let name = known ? split : inherited
+            if name.count == 2, let part = entity as? ModelEntity, var mesh = part.model {
+                mesh.materials = mesh.materials.map { _ in material(bucket: name[0], paint: name[1]) }
+                part.model = mesh
+                if baked[name[0]] != nil { refs.solids.append(part) }
+            }
+            if known, split != inherited {
+                if split[0].hasPrefix("Blink") { refs.blinkers.append(entity) }
+                if split[0] == "SpinWheel" { refs.spinners.append((entity, 0.5)) }
+            }
+            for child in entity.children { visit(child, name) }
+        }
+        visit(model, [])
+    }
+
+    // MARK: - Things that move
+
+    private static func addTargets(to room: Entity, refs: InteriorRefs) async {
+        guard let model = try? await Entity(named: "target", in: .main) else { return }
+        refs.freeSpots = [[-1.4, 2.4, 0.3], [1.5, 1.9, -2.4], [0.4, 1.3, -7.2], [-0.4, 1.7, -12.0]]
+        let spots: [SIMD3<Float>] = [
+            [0, 1.6, -8.6], [0.5, 1.75, -11.4], [-0.5, 1.35, -10.2],
+            [-2.2, 2.0, -3.0], [2.1, 2.3, -3.4], [0.2, 2.5, -2.4],
+        ]
+        let tints = [UIColor(red: 1, green: 0.55, blue: 0.15, alpha: 1),
+                     UIColor(red: 0.35, green: 1, blue: 0.55, alpha: 1),
+                     UIColor(red: 0.4, green: 0.85, blue: 1, alpha: 1)]
+        for (i, spot) in spots.enumerated() {
+            let target = model.clone(recursive: true)
+            target.recolour(partsNamed: "tint", unlitMat(tints[i % tints.count]))
+            let holder = Entity()
+            holder.addChild(target)
+            holder.position = spot
+            holder.components.set(CollisionComponent(shapes: [.generateSphere(radius: 0.25)]))
+            holder.components.set(InputTargetComponent())
+            room.addChild(holder)
+            refs.spinners.append((holder, i % 2 == 0 ? 0.5 : -0.7))
+            refs.targets.append(holder)
+            refs.targetBases.append(spot)
+        }
+    }
+
+    private static func addHologram(to room: Entity, refs: InteriorRefs) async {
+        refs.holoHolder.position = [hub.x, 1.17, hub.z]
+        room.addChild(refs.holoHolder)
+        guard let model = try? await Entity(named: "station", in: .main) else { return }
+        let bounds = model.visualBounds(relativeTo: nil)
+        let scale = 0.72 / max(bounds.extents.max(), 0.001)
+        let holder = Entity()
+        holder.addChild(model)
+        holder.scale = .init(repeating: scale)
+        holder.position = -bounds.center * scale
+        refs.holoHolder.addChild(holder)
+    }
+
+    private static func addSigns(to room: Entity, refs: InteriorRefs) {
         // Text reads along +Z, so that's the side turned to the room.
-        func face(_ e: Entity, at position: SIMD3<Float>) {
-            e.look(at: [c.x, position.y, c.z], from: position, relativeTo: nil, forward: .positiveZ)
-            root.addChild(e)
+        func face(_ e: Entity, degrees: Float, out: Float, y: Float) {
+            let a = degrees * .pi / 180
+            e.look(at: [hub.x, y, hub.z], from: [hub.x + sin(a) * out, y, hub.z - cos(a) * out],
+                   relativeTo: nil, forward: .positiveZ)
+            room.addChild(e)
         }
-        face(boxEnt([1.15, 0.6, 0.05], dark, at: .zero), at: [2.55, 2.0, c.z - 3.35])
-        face(refs.scoreHolder, at: [2.48, 2.12, c.z - 3.28])
+        let dark = pbrMat(UIColor(white: 0.03, alpha: 1), rough: 0.25)
+        for degrees: Float in [-30, 30] {
+            face(boxEnt([1.3, 0.24, 0.03], dark, at: .zero), degrees: degrees, out: 4.2, y: 1.84)
+        }
+        face(refs.scoreHolder, degrees: 30, out: 4.18, y: 1.84)
         refs.showScore(0)
-        face(textEnt("RIGHT PINCH: FIRE", size: 0.07, stripCyan), at: [2.48, 2.52, c.z - 3.24])
-        face(textEnt("LEFT PINCH: TELEPORT", size: 0.07, stripCyan), at: [2.48, 2.4, c.z - 3.24])
+        let cyan = unlitMat(UIColor(red: 0.45, green: 0.9, blue: 1, alpha: 1))
+        face(textEnt("TAP YOUR LEFT HAND", size: 0.085, cyan), degrees: -30, out: 4.17, y: 1.88)
+        face(textEnt("TO SWITCH TOOLS", size: 0.06, cyan), degrees: -30, out: 4.17, y: 1.77)
     }
 
-    private static func buildHoloTable(root: Entity, refs: InteriorRefs) {
-        let c = hub
-        root.addChild(cylEnt(0.85, 0.55, dark, at: [c.x, 0.425, c.z]))
-        root.addChild(cylEnt(0.05, 0.75, brass, at: [c.x, 0.88, c.z]))
-        let glowDisc = cylEnt(0.02, 0.62, stripCyan, at: [c.x, 0.92, c.z])
-        root.addChild(glowDisc)
-        let light = Entity()
-        light.components.set(PointLightComponent(color: UIColor(red: 0.4, green: 0.85, blue: 1, alpha: 1),
-                                                 intensity: 500, attenuationRadius: 3.5))
-        light.position = [c.x, 1.5, c.z]
-        root.addChild(light)
-        refs.holoHolder.position = [c.x, 1.45, c.z]
-        root.addChild(refs.holoHolder)
+    private static let earthCentre = SIMD3<Float>(-45, -34, -45)
+    private static let earthRadius: Float = 40
+
+    /// The glow hugs Earth's edge as seen from one spot, so it's rebuilt for
+    /// each place you stand. `eye` is in station space.
+    static func updateGlow(_ refs: InteriorRefs, eye: SIMD3<Float>) async {
+        guard let air = await Realism.atmosphere(centre: earthCentre, radius: earthRadius, eye: eye) else { return }
+        refs.glow.children.removeAll()
+        refs.glow.addChild(air)
     }
 
-    private static func buildProps(root: Entity, refs: InteriorRefs) {
-        // Crate stacks in two corners.
-        let crateSpots: [SIMD3<Float>] = [[-3.0, 0, 0.9], [3.1, 0, 0.2]]
-        for base in crateSpots {
-            root.addChild(boxEnt([0.8, 0.8, 0.8], orange, at: base + [0, 0.4, 0]))
-            root.addChild(boxEnt([0.62, 0.62, 0.62], hull, at: base + [0.15, 1.11, 0.05], rotY: 0.4))
-            root.addChild(boxEnt([0.5, 0.5, 0.5], dark, at: base + [-0.75, 0.25, 0.3], rotY: -0.3))
-        }
-        // Canisters with brass bands along the right wall.
-        for i in 0..<3 {
-            let p = SIMD3<Float>(3.45, 0, -2.6 + Float(i) * 0.75)
-            root.addChild(cylEnt(1.15, 0.3, hull, at: p + [0, 0.575, 0]))
-            root.addChild(cylEnt(0.06, 0.315, brass, at: p + [0, 0.9, 0]))
-            root.addChild(cylEnt(0.06, 0.315, brass, at: p + [0, 0.25, 0]))
-            let led = boxEnt([0.06, 0.06, 0.04], i == 1 ? ledRed : ledGreen, at: p + [-0.2, 1.0, 0.22])
-            root.addChild(led)
-            refs.blinkers.append(led)
-        }
-        // Zero-g floaters: a tool, a sphere and a cube drifting in the hub.
-        let tool = Entity()
-        tool.addChild(boxEnt([0.05, 0.05, 0.34], brass, at: [0, 0, 0]))
-        tool.addChild(boxEnt([0.11, 0.11, 0.08], dark, at: [0, 0, -0.2]))
-        tool.position = [-1.3, 1.9, -2.6]
-        root.addChild(tool)
-        refs.floaters.append((tool, tool.position, 0.7))
-        let ball = ModelEntity(mesh: .generateSphere(radius: 0.09), materials: [orange])
-        ball.position = [1.6, 2.2, -3.2]
-        root.addChild(ball)
-        refs.floaters.append((ball, ball.position, 1.9))
-        let cube = boxEnt([0.14, 0.14, 0.14], hull, at: [0.9, 1.5, 0.9], rotY: 0.5)
-        root.addChild(cube)
-        refs.floaters.append((cube, cube.position, 3.4))
-    }
-
-    private static func buildOutside(root: Entity, refs: InteriorRefs) {
-        // Earth and stars, seen through the portholes and the corridor window.
-        let earth = ModelEntity(mesh: .generateSphere(radius: 17),
-                                materials: [pbrMat(UIColor(red: 0.1, green: 0.3, blue: 0.8, alpha: 1), rough: 0.85)])
-        earth.position = [-30, -13, -16]
-        earth.name = "InteriorEarth"
+    /// Earth and stars, seen through the windows. Not lit by the room.
+    private static func addSpace(to root: Entity, refs: InteriorRefs) async {
+        let centre = earthCentre, radius = earthRadius
+        let earth = await Realism.earth(centre: centre, radius: radius, eye: [0, 1.5, -4], latitude: 22, longitude: -80, glowing: true)
         root.addChild(earth)
         refs.earth = earth
-        let starMat = unlitMat(.white)
-        let starMesh = MeshResource.generateSphere(radius: 0.35)
-        for _ in 0..<260 {
-            let d = simd_normalize(SIMD3<Float>(.random(in: -1...1), .random(in: -1...1), .random(in: -1...1)))
-            let star = ModelEntity(mesh: starMesh, materials: [starMat])
-            star.position = d * 85 + SIMD3<Float>(0, 0, -6)
-            star.scale = .init(repeating: .random(in: 0.4...1.3))
-            root.addChild(star)
+        // Circles Earth face-on to the windows, so it stays in view for longer
+        let peak = SIMD3<Float>(-30, 44, 15)
+        let moon = OrbitingMoon(around: centre, radius: 5, distance: 56,
+                                peak: peak, across: simd_cross(peak, -centre))
+        if let light = await Realism.spaceLight() {     // the room's lamps don't reach out here
+            root.addChild(light)
+            moon.root.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light))
         }
-        let sun = DirectionalLight()
-        sun.light.color = .white
-        sun.light.intensity = 1800
-        sun.look(at: .zero, from: [-6, 8, 4], relativeTo: nil)
-        root.addChild(sun)
+        root.addChild(moon.root)
+        refs.moon = moon
+        root.addChild(refs.glow)
+        await updateGlow(refs, eye: [0, 1.5, 0])
+        if let stars = Realism.stars(radius: 160, count: 1600) { root.addChild(stars) }
     }
+}
 
-    private static func buildTargets(root: Entity, refs: InteriorRefs) {
-        let spots: [SIMD3<Float>] = [
-            [0, 1.7, -8.6], [0.7, 2.0, -11.6], [-0.8, 1.4, -10.2],
-            [-2.2, 1.9, -3.4], [2.4, 2.3, -4.4], [0, 2.5, -1.0],
-        ]
-        refs.freeSpots = [[-1.2, 2.4, -0.2], [1.5, 1.9, -2.6], [0.6, 1.2, -7.4], [-0.6, 2.0, -12.2]]
-        let mats: [RealityKit.Material] = [
-            unlitMat(UIColor(red: 1, green: 0.5, blue: 0.1, alpha: 1)),
-            unlitMat(UIColor(red: 0.3, green: 1, blue: 0.5, alpha: 1)),
-            unlitMat(UIColor(red: 0.4, green: 0.8, blue: 1, alpha: 1)),
-        ]
-        for (i, p) in spots.enumerated() {
-            let t = torusEnt(0.23, 0.035, mats[i % mats.count])
-            t.name = "target"
-            t.position = p
-            root.addChild(t)
-            refs.spinners.append((t, i % 2 == 0 ? 0.9 : -1.2))
-            refs.targets.append(t)
-            refs.targetBases.append(p)
+extension Entity {
+    /// Swaps the material on every part whose name ends with `suffix`.
+    func recolour(partsNamed suffix: String, _ material: RealityKit.Material, inside: Bool = false) {
+        let match = inside || name.hasSuffix(suffix)
+        if match, let part = self as? ModelEntity, var mesh = part.model {
+            mesh.materials = mesh.materials.map { _ in material }
+            part.model = mesh
         }
+        for child in children { child.recolour(partsNamed: suffix, material, inside: match) }
     }
 }

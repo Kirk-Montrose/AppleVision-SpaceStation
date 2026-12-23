@@ -29,7 +29,7 @@ struct SpaceStationApp: App {
         WindowGroup {
             LaunchView().environment(model)
         }
-        .defaultSize(width: 460, height: 600)
+        .windowResizability(.contentSize)
 
         ImmersiveSpace(id: Space.orbit.rawValue) {
             OrbitView().onDisappear { model.closed(.orbit) }
@@ -52,25 +52,42 @@ struct LaunchView: View {
     @State private var busy = false
 
     var body: some View {
-        VStack(spacing: 16) {
-            // Out of the way once you're inside a space
-            if model.open == nil { StationLoaderView() }
-            Text("Space Station").font(.largeTitle)
-            Text(busy ? "Boarding the station…"
-                      : "Watch it hang over Earth, or step inside.\nRight pinch fires, left pinch teleports.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-            Button(model.open == .orbit ? "Return home" : "Go to orbit") {
-                Task { await toggle(.orbit) }
-            }
-            .buttonStyle(.bordered)
-            Button(model.open == .interior ? "Leave the station" : "Step inside the station") {
-                Task { await toggle(.interior) }
-            }
-            .buttonStyle(.borderedProminent)
+        Group {
+            if model.open == nil { welcome } else { bar }
         }
         .disabled(busy)
-        .padding()
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 16) {
+            StationLoaderView()
+            Text("Space Station").font(.largeTitle)
+            Text(busy ? "Boarding the station…"
+                      : "Watch it hang over Earth, or step inside.\nTap your left hand to pick a tool, pinch to use it.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+            buttons
+        }
+        .padding(30)
+        .frame(width: 480, height: 600)
+    }
+
+    /// Slim enough not to block the view once you're in a space.
+    private var bar: some View {
+        HStack(spacing: 12) { buttons }
+            .padding(16)
+            .fixedSize()
+    }
+
+    @ViewBuilder private var buttons: some View {
+        Button(model.open == .orbit ? "Return home" : "Go to orbit") {
+            Task { await toggle(.orbit) }
+        }
+        .buttonStyle(.bordered)
+        Button(model.open == .interior ? "Leave the station" : "Step inside the station") {
+            Task { await toggle(.interior) }
+        }
+        .buttonStyle(.borderedProminent)
     }
 
     private func toggle(_ space: Space) async {
