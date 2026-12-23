@@ -53,7 +53,8 @@ struct LaunchView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            StationLoaderView()
+            // Out of the way once you're inside a space
+            if model.open == nil { StationLoaderView() }
             Text("Space Station").font(.largeTitle)
             Text(busy ? "Boarding the station…"
                       : "Watch it hang over Earth, or step inside.\nRight pinch fires, left pinch teleports.")

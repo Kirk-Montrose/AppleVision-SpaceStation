@@ -1,5 +1,4 @@
 import Foundation
-import ARKit
 import RealityKit
 import UIKit
 
@@ -61,12 +60,13 @@ final class Teleporter {
         hideAim()
     }
 
-    func update(dt: Float, hand: HandAnchor?, head: simd_float4x4?) {
+    /// `pinchGap` and `knuckle` come from the aiming hand; nil when it's out of view.
+    func update(dt: Float, pinchGap: Float?, knuckle: SIMD3<Float>?, head: simd_float4x4?) {
         aimLock = max(0, aimLock - dt)
-        let phase = pinch.update(hand, dt: dt)
+        let phase = pinch.update(gap: pinchGap, dt: dt)
         switch phase {
         case .held where aimLock <= 0:
-            if let hand, let head { updateAim(hand: hand, head: head, dt: dt) }
+            if let knuckle, let head { updateAim(knuckle: knuckle, head: head, dt: dt) }
         case .released where aimLock <= 0:
             if let aim { teleport(to: aim) }
         default:
@@ -78,10 +78,9 @@ final class Teleporter {
 
     // MARK: - Aiming
 
-    private func updateAim(hand: HandAnchor, head: simd_float4x4, dt: Float) {
+    private func updateAim(knuckle: SIMD3<Float>, head: simd_float4x4, dt: Float) {
         // The knuckle barely moves when the pinch opens, so letting go
         // doesn't throw the aim off the way the fingertips would.
-        guard let knuckle = hand.position(.indexFingerKnuckle) else { return }
         var right = SIMD3<Float>(head.columns.0.x, 0, head.columns.0.z)
         right = simd_length(right) > 0.01 ? simd_normalize(right) : [1, 0, 0]
         let shoulder = head.translation - right * 0.17 - SIMD3<Float>(0, 0.2, 0)

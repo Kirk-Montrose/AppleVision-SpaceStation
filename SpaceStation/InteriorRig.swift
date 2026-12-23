@@ -71,7 +71,7 @@ final class InteriorRig {
     }
 
     private func placeMenu(beside position: SIMD3<Float>) {
-        menu?.look(at: position + [0, 1.5, 0], from: position + [-0.6, 1.0, -0.35],
+        menu?.look(at: position + [0, 1.5, 0], from: position + [-0.45, 1.2, -0.7],
                    relativeTo: nil, forward: .positiveZ)
     }
 
@@ -117,10 +117,12 @@ final class InteriorRig {
     func update(dt: Float) {
         time += dt
         gun.update(dt: dt, hand: hands.right)
-        if triggerPinch.update(hands.right, dt: dt) == .held {
+        if triggerPinch.update(gap: hands.right?.pinchGap, dt: dt) == .held {
             fire(toward: gun.muzzlePosition + gun.forward * 12)
         }
-        teleporter.update(dt: dt, hand: hands.left, head: hands.headTransform())
+        teleporter.update(dt: dt, pinchGap: hands.left?.pinchGap,
+                          knuckle: hands.left?.position(.indexFingerKnuckle),
+                          head: hands.headTransform())
         updateBullets(dt: dt)
         updateBursts(dt: dt)
         animateStation(dt: dt)

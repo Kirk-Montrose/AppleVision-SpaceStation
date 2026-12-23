@@ -5,5 +5,5 @@
 <key>UIApplicationSupportsMultipleScenes</key><true/>
 <key>UISceneConfigurations</key><dict/>
 </dict>
-<key>NSHandsTrackingUsageDescription</key><string>The ray gun is attached to your right hand, so the app tracks your hand to place it and to fire when you pinch.</string>
+<key>NSHandsTrackingUsageDescription</key><string>The app tracks your hands to fit the gloves, hold the ray gun in your right hand, and let you pinch to fire and teleport.</string>
 </dict></plist>

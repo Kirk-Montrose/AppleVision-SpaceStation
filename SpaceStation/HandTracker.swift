@@ -67,6 +67,12 @@ extension HandAnchor {
         guard isTracked, let handSkeleton else { return nil }
         return (originFromAnchorTransform * handSkeleton.joint(name).anchorFromJointTransform).translation
     }
+
+    /// Thumb tip to index tip, or nil when the hand is out of view.
+    var pinchGap: Float? {
+        guard let thumb = position(.thumbTip), let index = position(.indexFingerTip) else { return nil }
+        return simd_distance(thumb, index)
+    }
 }
 
 /// Thumb-to-index pinch. Closing and opening use different distances so a
@@ -80,14 +86,13 @@ struct PinchDetector {
     private let openDistance: Float = 0.035
     private let lossGrace: Float = 0.25
 
-    mutating func update(_ hand: HandAnchor?, dt: Float) -> Phase {
-        guard let thumb = hand?.position(.thumbTip), let index = hand?.position(.indexFingerTip) else {
+    mutating func update(gap: Float?, dt: Float) -> Phase {
+        guard let gap else {
             lostFor += dt
             if lostFor > lossGrace { isPinching = false }   // cancelled, not released
             return isPinching ? .held : .open
         }
         lostFor = 0
-        let gap = simd_distance(thumb, index)
         if isPinching {
             if gap < openDistance { return .held }
             isPinching = false

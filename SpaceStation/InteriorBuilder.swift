@@ -376,8 +376,8 @@ enum InteriorBuilder {
         face(boxEnt([1.15, 0.6, 0.05], dark, at: .zero), at: [2.55, 2.0, c.z - 3.35])
         face(refs.scoreHolder, at: [2.48, 2.12, c.z - 3.28])
         refs.showScore(0)
-        face(textEnt("RIGHT PINCH: FIRE", size: 0.07, stripCyan), at: [2.48, 1.62, c.z - 3.24])
-        face(textEnt("LEFT PINCH: TELEPORT", size: 0.07, stripCyan), at: [2.48, 1.5, c.z - 3.24])
+        face(textEnt("RIGHT PINCH: FIRE", size: 0.07, stripCyan), at: [2.48, 2.52, c.z - 3.24])
+        face(textEnt("LEFT PINCH: TELEPORT", size: 0.07, stripCyan), at: [2.48, 2.4, c.z - 3.24])
     }
 
     private static func buildHoloTable(root: Entity, refs: InteriorRefs) {

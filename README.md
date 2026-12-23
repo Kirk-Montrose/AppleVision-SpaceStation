@@ -6,7 +6,15 @@ The launch window has a cute animated 3D station as its loader/splash (LoaderVie
 
 Two immersive spaces: "Go to orbit" (the station over Earth) and "Step inside the station".
 
-Inside: a hub with four working consoles (glowing screens, button grids, blinking LEDs), a holo table with a rotating miniature of the station, an airlock with a spinning door wheel and hazard stripes, crates and canisters, zero-g floaters, portholes onto Earth and stars, and a corridor to an observation window. The ray gun (white/orange, glowing cyan core, copper coils, pink emitter) is attached to your right hand via ARKit hand tracking — pinch thumb to index finger to fire pink tracers with muzzle flash and recoil. Six floating target rings score on the wall board ("TARGETS n"); hit rings pop and move. In the simulator there's no hand tracking, so the gun floats at your lower right and tapping/pinching anything fires at it. Hand tracking needs the NSHandsTrackingUsageDescription in Info.plist (added).
+Inside: a hub with four working consoles (glowing screens, button grids, blinking LEDs), a holo table with a rotating miniature of the station, an airlock with a spinning door wheel and hazard stripes, crates and canisters, zero-g floaters, portholes onto Earth and stars, and a corridor to an observation window. The ray gun (white/orange, glowing cyan core, copper coils, pink emitter) sits in your right hand via ARKit hand tracking. Six floating target rings score on the wall board; hit rings pop and move.
+
+Controls inside:
+- Right pinch: fire (hold to keep firing).
+- Left pinch: hold to aim the beam at the floor, let go to teleport to the marker. The marker only lands on clear floor.
+- The Hub / Corridor / Observation menu floats at your lower left.
+- Simulator, or hand tracking declined: click or pinch the floor to teleport, anything else to shoot at it.
+
+Interior code: `InteriorView` (SwiftUI view + menu), `InteriorRig` (game loop), `InteriorBuilder` (geometry), `RayGun`, `Teleporter`, `HandTracker` (all ARKit access), `GloveRig`. Station things are children of `rig.station`, which teleporting moves; anything that stays with the player goes in `rig.player`.
 
 Fixes made Dec 23 along the way: Info.plist no longer declares a volumetric default scene role (that crashed the app at launch — "no scenes declared match UIWindowSceneSessionRoleVolumetricApplication" — because the launch window is a plain window, a leftover from the Park Ave project's plist). InteriorBuilder.swift must not import SwiftUI: SwiftUI's `Material` type makes RealityKit's `Material` ambiguous (42 build issues, all from that one clash); it imports Foundation/RealityKit/UIKit and qualifies `RealityKit.Material`.
 
